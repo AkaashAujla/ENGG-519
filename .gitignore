@@ -1,0 +1,19 @@
+# .gitignore
+.env
+predictions/
+isic2019/
+.venv310/
+best_melanoma_model.pt
+Melanoma_Classification.ipynb
+melanoma_notebook_and_streamlit_chatbot_updates.py
+test.py
+test_genai_key.py
+OldFiles/
+
+# Python artifacts
+__pycache__/
+*.pyc
+.ipynb_checkpoints/
+
+# macOS
+.DS_Store
