@@ -1,0 +1,12 @@
+python-dotenv
+streamlit
+google-genai
+torch
+torchvision
+torchaudio
+pandas
+scikit-learn
+Pillow
+gradio
+matplotlib
+scikit-image

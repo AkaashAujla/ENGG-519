@@ -1,58 +1,68 @@
-# chatbot_app_streamlit.py
 from dotenv import load_dotenv
-load_dotenv(dotenv_path=".env", override=True)
-
+from pathlib import Path
 import streamlit as st
 import os
 import glob
 import json
-from dotenv import load_dotenv
 
 # Load environment variables from .env
-load_dotenv()
+load_dotenv(dotenv_path=Path(__file__).parent / '.env', override=True)
 
+# Import Gemini SDK
 try:
     from google import genai
     from google.genai import types
-    from google.genai import parts as _parts
-
-except Exception:
+    GENAI_AVAILABLE = True
+except Exception as e:
+    st.error(f"Failed to import google.genai: {e}")
     genai = None
     types = None
+    GENAI_AVAILABLE = False
 
+# Page configuration
 st.set_page_config(page_title="Melanoma AI — Gemini Chat", layout="centered")
 st.title("Melanoma AI — Gemini Chat Interface")
 
-# ---- Gemini API key ----
-# Create a .env file with:
+# Get API key from environment
 api_key = os.getenv("GEMINI_API_KEY", "")
-st.write("DEBUG - API key loaded?", bool(api_key))
 if not api_key:
     st.warning("GEMINI_API_KEY not found. Create a .env file with GEMINI_API_KEY=YOUR_KEY and restart.")
-    # still allow local fallback
 
 # ---- Cached Gemini client ----
 @st.cache_resource
-def get_persistent_client(key):
-    if genai is None or not key:
+def _create_client_for_key(key):
+    "Create and cache a Gemini client for the given API key."
+    if not key or not GENAI_AVAILABLE:
         return None
-    return genai.Client(api_key=key)
+    try:
+        return genai.Client(api_key=key)
+    except Exception as e:
+        st.error(f"Failed to create Gemini client: {e}")
+        return None
 
-persistent_client = get_persistent_client(api_key)
+def get_persistent_client():
+    "Return a genai client using the current GEMINI_API_KEY (or None)."
+    key = os.getenv("GEMINI_API_KEY", "")
+    if not key or not GENAI_AVAILABLE:
+        return None
+    return _create_client_for_key(key)
 
-# ---- helper: find prediction JSON by name+age ----
+persistent_client = get_persistent_client()
+
+# ---- Helper: find prediction JSON by name and age ----
 PRED_DIR = "predictions"
 
 def find_prediction_by_name_age(name, age, pred_dir=PRED_DIR):
-    """Return path and loaded JSON matching name & age (string compare). Most-recent wins."""
+    "Return path and loaded JSON matching name & age. Most-recent file wins."
     files = glob.glob(os.path.join(pred_dir, "pred_*.json"))
     matches = []
     for f in files:
         try:
             with open(f, "r") as fh:
                 rec = json.load(fh)
-            # normalize and compare
-            if str(rec.get("name","")).strip().lower() == str(name).strip().lower() and str(rec.get("age","")).strip() == str(age).strip():
+            # Normalize and compare
+            if (str(rec.get("name", "")).strip().lower() == str(name).strip().lower() and 
+                str(rec.get("age", "")).strip() == str(age).strip()):
                 matches.append((os.path.getmtime(f), f, rec))
         except Exception:
             continue
@@ -61,35 +71,35 @@ def find_prediction_by_name_age(name, age, pred_dir=PRED_DIR):
     matches.sort(reverse=True, key=lambda x: x[0])
     return matches[0][1], matches[0][2]
 
-# ---- Create session helper ----
-def create_new_chat_session(client, system_instruction, record=None, history=None):
-    """Create a Gemini chat session with a system instruction and optional initial context record."""
+# ---- Create chat session ----
+def create_new_chat_session(client, system_instruction, record=None):
+    "Create a Gemini chat session with a system instruction and optional initial context record."
     if client is None or types is None:
         return None
+    
     cfg = types.GenerateContentConfig(system_instruction=system_instruction)
     gemini_history = []
     
     if record:
         record_text = "Patient record: " + json.dumps(record)
         gemini_history.append(types.Content(role="user", parts=[types.Part(text=record_text)]))
+    
+    try:
+        return client.chats.create(model="gemini-2.5-flash", config=cfg, history=gemini_history)
+    except Exception as e:
+        st.error(f"Failed to create chat session: {e}")
+        return None
 
-    if history:
-        for msg in history:
-            if msg.get("role") and msg.get("content"):
-                role = "user" if msg["role"] == "user" else "model"
-                gemini_history.append(types.Content(role=role, parts=[types.Part(text=msg["content"])]))
-
-    return client.chats.create(model="gemini-2.5-flash", config=cfg, history=gemini_history)
-
-# ---- Deterministic risk box logic ----
+# ---- Deterministic risk assessment ----
 def compute_local_risk(record):
-    """Return (level, reason). level in {'high','medium','low','unknown'}."""
+    "Return (level, reason). Level in {'high', 'medium', 'low', 'unknown'}."
     if not record:
         return "unknown", "No record loaded"
-    pred = str(record.get("prediction","")).lower()
+    
+    pred = str(record.get("prediction", "")).lower()
     probs = record.get("probabilities", [])
 
-    if any(k in pred for k in ["mel", "melanoma"]):
+    if any(keyword in pred for keyword in ["mel", "melanoma"]):
         return "high", "Model predicts melanoma-like label"
 
     if probs:
@@ -98,6 +108,7 @@ def compute_local_risk(record):
             return "medium", f"Model confident (p={max_p:.2f}) for a non-melanoma label"
         if max_p >= 0.25:
             return "low", f"Model uncertain (p={max_p:.2f})"
+    
     return "low", "No strong model indicators"
 
 RISK_COLORS = {
@@ -107,7 +118,7 @@ RISK_COLORS = {
     "unknown": ("#ececec", "#333333")
 }
 
-# ---- Session state: messages + chat object + loaded record + starter flag ----
+# ---- Session state initialization ----
 if "messages" not in st.session_state:
     st.session_state.messages = []
 if "gemini_chat" not in st.session_state:
@@ -117,10 +128,10 @@ if "loaded_record" not in st.session_state:
 if "starter_sent" not in st.session_state:
     st.session_state.starter_sent = False
 
-# ---- Initial small form: Name, Age, Role ----
+# ---- Initial form: Name, Age, Role ----
 with st.form(key="init_form"):
     st.markdown("### Start session — enter Name and Age and choose role")
-    col1, col2 = st.columns([2,1])
+    col1, col2 = st.columns([2, 1])
     with col1:
         form_name = st.text_input("Name", value="")
     with col2:
@@ -129,6 +140,7 @@ with st.form(key="init_form"):
     submitted = st.form_submit_button("Load Record & Start Chat")
 
 def stream_gemini_response(chat_obj, prompt_text):
+    "Stream a response from Gemini and return the full text."
     full = ""
     try:
         stream = chat_obj.send_message_stream(prompt_text)
@@ -139,7 +151,7 @@ def stream_gemini_response(chat_obj, prompt_text):
     except Exception as e:
         return f"[Error streaming from Gemini: {e}]"
 
-# When form submitted: find JSON and create chat
+# ---- Handle form submission ----
 if submitted:
     if not form_name or not form_age:
         st.error("Please enter both Name and Age.")
@@ -148,40 +160,42 @@ if submitted:
         if record is None:
             st.error(f"No record found for name '{form_name}' age '{form_age}' in {PRED_DIR}/")
         else:
-            st.success(f"Loaded record from `{os.path.basename(file_path)}`")
+            st.success(f"✓ Loaded record from `{os.path.basename(file_path)}`")
             st.session_state.loaded_record = record
-            st.session_state.starter_sent = False  # reset
+            st.session_state.starter_sent = False
+            st.session_state.messages = []  # Clear previous messages
 
+            # Set system instruction based on role
             if role == "Patient":
                 sys_instr = (
-                    "You are a medical assistant speaking to a patient. Use simple, non-technical language. "
-                    "Explain the result, provide practical next steps and reassurance, and suggest when to seek medical evaluation."
+                    "You are a medical assistant speaking to a patient that interacts with the patients in the check-up rooms."
+                    "Use simple, non-technical language to describe a simple outline for the patient"
+                    "Explain the result, provide practical next steps and reassurance, and suggest when to seek medical evaluation if something happens later when they are not in the hospital or clinic."
                 )
             else:
                 sys_instr = (
                     "You are a clinical assistant for a physician. Use technical language, provide concise evidence-based suggestions, "
-                    "and produce copy-pasteable notes suitable for a chart or referral letter."
+                    "you are only interacting with the physician in the check-up rooms, and produce copy-pasteable notes suitable for a chart or referral letter."
                 )
 
             if persistent_client is None:
-                st.warning("Gemini client not available (genai package missing or API key not set). Showing local summary only.")
-                pred = record.get("prediction","(unknown)")
+                st.warning("Gemini client not available. API key may be missing or invalid. Showing local summary only.")
+                pred = record.get("prediction", "(unknown)")
                 probs = record.get("probabilities", [])
                 top_p = max(probs) if probs else None
                 st.markdown("**Local summary (no Gemini)**")
                 st.write(f"Name: {record.get('name')}, Age: {record.get('age')}, Prediction: {pred} (p={top_p})")
-                if role == "Patient":
-                    st.write("Patient-facing summary: This is a brief non-technical summary you can read aloud.")
-                else:
-                    st.write("Physician-facing summary: Technical notes and suggested chart text.")
             else:
-                try:
-                    st.session_state.gemini_chat = create_new_chat_session(persistent_client, sys_instr, record=record)
-                except Exception as e:
-                    st.error("Failed to create Gemini session: " + str(e))
-                    st.session_state.gemini_chat = None
+                st.session_state.gemini_chat = create_new_chat_session(
+                    persistent_client, 
+                    sys_instr, 
+                    record=record
+                )
 
-if st.session_state.loaded_record and st.session_state.gemini_chat and not st.session_state.starter_sent:
+# ---- Generate initial assessment ----
+if (st.session_state.loaded_record and 
+    st.session_state.gemini_chat and 
+    not st.session_state.starter_sent):
 
     risk_level, risk_reason = compute_local_risk(st.session_state.loaded_record)
 
@@ -192,8 +206,8 @@ if st.session_state.loaded_record and st.session_state.gemini_chat and not st.se
 
     assistant_text = stream_gemini_response(st.session_state.gemini_chat, starter_prompt)
 
-    # display assistant and risk box side-by-side
-    left, right = st.columns([4,1])
+    # Display assistant response and risk box side-by-side
+    left, right = st.columns([4, 1])
     with left:
         st.markdown("**Assistant (initial assessment):**")
         st.write(assistant_text)
@@ -206,11 +220,10 @@ if st.session_state.loaded_record and st.session_state.gemini_chat and not st.se
             unsafe_allow_html=True
         )
 
-    # append assistant
     st.session_state.messages.append({"role": "assistant", "content": assistant_text})
     st.session_state.starter_sent = True
 
-# ---- Display previous messages stored in session_state ----
+# ---- Display chat history ----
 if st.session_state.messages:
     for message in st.session_state.messages:
         with st.chat_message(message["role"]):
@@ -218,19 +231,15 @@ if st.session_state.messages:
 
 # ---- Chat input loop ----
 if prompt := st.chat_input("Ask a question..."):
-    # local fallback
     if persistent_client is None or st.session_state.gemini_chat is None:
-        st.write("Gemini not configured; local fallback echo:")
-        st.write("Assistant (local fallback): I heard: " + prompt)
-        st.session_state.messages.append({"role":"user","content":prompt})
-        st.session_state.messages.append({"role":"assistant","content":"(local fallback) I heard: " + prompt})
+        st.warning("Gemini not configured. Please check your API key and try loading a record again.")
     else:
-        # display user message
-        st.session_state.messages.append({"role":"user","content":prompt})
+        # Display user message
+        st.session_state.messages.append({"role": "user", "content": prompt})
         with st.chat_message("user"):
             st.markdown(prompt)
 
-        # stream response
+        # Stream assistant response
         active_chat = st.session_state.gemini_chat
         with st.chat_message("assistant"):
             placeholder = st.empty()
@@ -242,6 +251,6 @@ if prompt := st.chat_input("Ask a question..."):
                         full_response += chunk.text
                         placeholder.markdown(full_response + "▌")
                 placeholder.markdown(full_response)
-                st.session_state.messages.append({"role":"assistant","content":full_response})
+                st.session_state.messages.append({"role": "assistant", "content": full_response})
             except Exception as e:
-                st.error("Error sending message to Gemini: " + str(e))
+                st.error(f"Error sending message to Gemini: {e}")
